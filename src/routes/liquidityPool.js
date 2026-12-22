@@ -8,7 +8,7 @@ const { success, toISOTimestamp} = require("../utils/response");
 const cacheService = require("../services/cache");
 const cacheTTL = require("../config/cacheConfig");
 const { parsePaginationParams, resolveCursorForPage } = require("../utils/pagination");
-const { StrKey } = require("@stellar/stellar-sdk");
+const { StrKey, Asset } = require("@stellar/stellar-sdk");
 const { normalizeAssetFromString, normalizeAsset } = require("../utils/asset");
 const { isNativeAsset } = require("../utils/assetHelpers");
 const { formatAmount } = require("../utils/formatAmount");
@@ -57,6 +57,84 @@ function parseAssetFilter(value, field) {
     issuer,
     cacheToken: `${code}:${issuer}`,
   };
+}
+
+/** Horizon's ?reserves= filter accepts at most the two assets of a pool. */
+const MAX_RESERVE_ASSETS = 2;
+
+function makeReservesValidationError(value, message) {
+  const err = new Error(message);
+  err.isValidation = true;
+  err.field = "reserves";
+  err.receivedValue = String(value).slice(0, 200);
+  err.expectedFormat = "One or two comma-separated assets: XLM or CODE:ISSUER (e.g. XLM,USDC:G...)";
+  err.status = 400;
+  return err;
+}
+
+/**
+ * Parse the optional ?reserves= filter for GET /liquidity-pools.
+ *
+ * Accepts one or two comma-separated assets in the README asset format:
+ * "XLM" (also "native" or "XLM:native") for the native asset, or
+ * "CODE:ISSUER" with a 1-12 character alphanumeric code and a valid G...
+ * issuer. Asset codes keep their case, because Stellar asset codes are
+ * case-sensitive.
+ *
+ * @param {string|string[]|undefined} value - Raw query value
+ * @returns {{ assets: Asset[], cacheToken: string }|null} null when absent
+ */
+function parseReservesFilter(value) {
+  if (value === undefined) return null;
+  if (Array.isArray(value)) {
+    throw makeReservesValidationError(
+      value.join(","),
+      "Query parameter 'reserves' must be given once, as a comma-separated list of one or two assets.",
+    );
+  }
+
+  const entries = String(value).split(",").map((entry) => entry.trim());
+  if (entries.length > MAX_RESERVE_ASSETS) {
+    throw makeReservesValidationError(
+      value,
+      `Query parameter 'reserves' accepts at most ${MAX_RESERVE_ASSETS} assets; received ${entries.length}.`,
+    );
+  }
+
+  const assets = [];
+  const tokens = [];
+  for (const entry of entries) {
+    let asset;
+    if (/^(xlm|native|xlm:native)$/i.test(entry)) {
+      asset = Asset.native();
+    } else {
+      const parts = entry.split(":");
+      const [code, issuer] = parts;
+      if (
+        parts.length !== 2 ||
+        !/^[A-Za-z0-9]{1,12}$/.test(code || "") ||
+        !StrKey.isValidEd25519PublicKey(issuer || "")
+      ) {
+        throw makeReservesValidationError(
+          value,
+          `Query parameter 'reserves' has an invalid asset "${entry.slice(0, 80)}". Each asset must be "XLM" or "CODE:ISSUER" (e.g. USDC:G...).`,
+        );
+      }
+      asset = new Asset(code, issuer);
+    }
+
+    const token = asset.isNative() ? "XLM" : `${asset.getCode()}:${asset.getIssuer()}`;
+    if (tokens.includes(token)) {
+      throw makeReservesValidationError(
+        value,
+        `Query parameter 'reserves' lists the asset "${token.slice(0, 80)}" more than once.`,
+      );
+    }
+    tokens.push(token);
+    assets.push(asset);
+  }
+
+  return { assets, cacheToken: [...tokens].sort().join(",") };
 }
 
 function tradeAssetMatchesFilter(trade, side, filter) {
@@ -124,15 +202,25 @@ function mapLiquidityPool(pool) {
  * Returns a paginated list of liquidity pools from Horizon. Cursor pagination
  * is preferred; page-based pagination is also supported for clients that do
  * not want to manage opaque Horizon paging tokens.
+ *
+ * Optional ?reserves=XLM,CODE:ISSUER (one or two assets) limits the list to
+ * pools holding those reserve assets via Horizon's reserves filter. Three or
+ * more assets, a duplicate or a malformed entry returns 400. The response
+ * shape is the same with or without the filter.
  */
-router.get("/", declareParams(["limit", "order", "cursor", "page", "fresh"]), async (req, res, next) => {
+router.get("/", declareParams(["limit", "order", "cursor", "page", "fresh", "reserves"]), async (req, res, next) => {
   try {
     const { limit, order, cursor: requestedCursor, page } = parsePaginationParams(req.query);
+    const reservesFilter = parseReservesFilter(req.query.reserves);
     const fresh = req.query.fresh === true || req.query.fresh === "true";
+    const poolsQuery = () => {
+      const query = server.liquidityPools();
+      return reservesFilter ? query.forAssets(...reservesFilter.assets) : query;
+    };
     const cursor = page
       ? await resolveCursorForPage(
           (batchLimit, batchCursor) => {
-            let query = server.liquidityPools().limit(batchLimit).order(order);
+            let query = poolsQuery().limit(batchLimit).order(order);
             if (batchCursor) query = query.cursor(batchCursor);
             return query;
           },
@@ -141,7 +229,7 @@ router.get("/", declareParams(["limit", "order", "cursor", "page", "fresh"]), as
           order,
         )
       : requestedCursor;
-    const cacheKey = `liquidity-pools:${limit}:${order}:${cursor || ""}`;
+    const cacheKey = `liquidity-pools:${limit}:${order}:${cursor || ""}:${reservesFilter ? reservesFilter.cacheToken : ""}`;
 
     if (!fresh) {
       const cached = cacheService.get(cacheKey);
@@ -151,7 +239,7 @@ router.get("/", declareParams(["limit", "order", "cursor", "page", "fresh"]), as
       }
     }
 
-    let query = server.liquidityPools().limit(limit).order(order);
+    let query = poolsQuery().limit(limit).order(order);
     if (cursor) query = query.cursor(cursor);
     const response = await query.call();
     const records = response.records || [];

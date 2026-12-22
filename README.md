@@ -219,7 +219,7 @@ Authorization checks use each operation's low, medium, or high threshold. `allow
 
 | Method | Path | Description | Query Params |
 | ------ | ---- | ----------- | ------------ |
-| GET | `/liquidity-pools` | List liquidity pools with normalized reserves, fees, shares, and trustline metadata | `limit`, `cursor`, `page`, `order`, `fresh` |
+| GET | `/liquidity-pools` | List liquidity pools with normalized reserves, fees, shares, and trustline metadata | `limit`, `cursor`, `page`, `order`, `fresh`, `reserves` (one or two assets, `XLM` or `CODE:ISSUER`, comma-separated: only pools holding them) |
 | GET | `/liquidity-pools/:id` | Live pool details from Horizon (reserves, fee, shares) | — |
 | GET | `/liquidity-pools/:id/profitability` | Estimated annualized fee income | — |
 | GET | `/liquidity-pools/:id/reserve-ratio` | Reserve ratio and drift from equal | — |
